@@ -15,7 +15,6 @@ jobs:
       ORCA_BACKGROUND_LAUNCH: '1'
       ORCA_BUILD_OUTPUT_CACHE: '0'
       ORCA_TELEMETRY_DISABLED: '1'
-      FIXTURE_RUNNER_ENVIRONMENT: ${{ runner.environment }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -26,22 +25,26 @@ jobs:
           ref: baae60bf2c9fa34f072c8b6b7c4863ec8859c8cb
           persist-credentials: false
           path: release
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
       - name: Prepare disposable credentials
         run: |
-          test "$FIXTURE_RUNNER_ENVIRONMENT" = github-hosted
+          test "$RUNNER_ENVIRONMENT" = github-hosted
           chain="$RUNNER_TEMP/fixture.keychain-db"
           security create-keychain -p fixture "$chain"
           security unlock-keychain -p fixture "$chain"
           security set-keychain-settings -lut 2400 "$chain"
           security default-keychain -s "$chain"
           security list-keychains -s "$chain"
-          for profile in release candidate shared; do
+          for profile in release candidate shared release-reset candidate-reset release-timeout candidate-timeout; do
             node candidate/verification/prepare.cjs "$RUNNER_TEMP/$profile" "$HOME"
           done
       - name: Build and run both versions
         run: |
           set -e
           driver="$GITHUB_WORKSPACE/candidate/verification/driver.cjs"
+          failed=0
           for build in release candidate; do
             (
               cd "$build"
@@ -49,12 +52,18 @@ jobs:
                 echo "$build desktop build failed"
                 exit 1
               fi
-              node "$driver" "$build" "$RUNNER_TEMP/$build" full
-            ) || echo "$build verification incomplete"
+              failed_cases=0
+              node "$driver" "$build" "$RUNNER_TEMP/$build" full || failed_cases=1
+              for scenario in reset timeout; do
+                node "$driver" "$build" "$RUNNER_TEMP/$build-$scenario" "$scenario" || failed_cases=1
+              done
+              exit "$failed_cases"
+            ) || failed=1
           done
-          (cd release && node "$driver" release-save "$RUNNER_TEMP/shared" save) || echo 'Release save incomplete'
-          (cd candidate && node "$driver" candidate-reopen "$RUNNER_TEMP/shared" reopen) || echo 'Candidate reopen incomplete'
-          (cd release && node "$driver" release-reopen "$RUNNER_TEMP/shared" reopen) || echo 'Release reopen incomplete'
+          (cd release && node "$driver" release-save "$RUNNER_TEMP/shared" save) || failed=1
+          (cd candidate && node "$driver" candidate-reopen "$RUNNER_TEMP/shared" reopen) || failed=1
+          (cd release && node "$driver" release-reopen "$RUNNER_TEMP/shared" reopen) || failed=1
+          exit "$failed"
       - name: Remove disposable credentials
         if: always()
         run: security delete-keychain "$RUNNER_TEMP/fixture.keychain-db"

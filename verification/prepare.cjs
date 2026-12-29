@@ -28,6 +28,7 @@ const codexManagedAccounts = ['a','b'].map(letter => {
   const id = 'codex-' + letter
   const managedHomePath = join('data','codex-accounts',id,'home')
   codexAuth(managedHomePath, letter)
+  fs.writeFileSync(path.join(managedHomePath,'.orca-managed-home'), id+'\n')
   return {id,email:id+'@example.invalid',managedHomePath,managedHomeRuntime:'host',providerAccountId:'fixture-'+letter,...metadata}
 })
 const claudeManagedAccounts = ['a','b'].map(letter => {
