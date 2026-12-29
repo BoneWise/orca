@@ -19,18 +19,11 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          path: candidate
-      - uses: actions/checkout@v6
-        with:
-          ref: baae60bf2c9fa34f072c8b6b7c4863ec8859c8cb
-          persist-credentials: false
-          path: release
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-      - name: Prepare disposable credentials
+      - name: Prepare fixtures
         run: |
           test "$RUNNER_ENVIRONMENT" = github-hosted
+          mkdir "$RUNNER_TEMP/driver"
+          cp verification/* "$RUNNER_TEMP/driver/"
           chain="$RUNNER_TEMP/fixture.keychain-db"
           security create-keychain -p fixture "$chain"
           security unlock-keychain -p fixture "$chain"
@@ -38,32 +31,65 @@ jobs:
           security default-keychain -s "$chain"
           security list-keychains -s "$chain"
           for profile in release candidate shared release-reset candidate-reset release-timeout candidate-timeout; do
-            node candidate/verification/prepare.cjs "$RUNNER_TEMP/$profile" "$HOME"
+            node "$RUNNER_TEMP/driver/prepare.cjs" "$RUNNER_TEMP/$profile" "$HOME"
           done
-      - name: Build and run both versions
+      - uses: actions/checkout@v6
+        with:
+          ref: baae60bf2c9fa34f072c8b6b7c4863ec8859c8cb
+          persist-credentials: false
+      - name: Install dependencies
+        uses: ./.github/actions/install-node-dependencies
+        with:
+          native-runtime: electron
+          cache-pnpm-store: 'false'
+          persist-native-cache: 'false'
+      - name: Build release
+        id: release
         run: |
-          set -e
-          driver="$GITHUB_WORKSPACE/candidate/verification/driver.cjs"
+          pnpm run build:electron-vite --mode e2e > "$RUNNER_TEMP/release-build.log" 2>&1
+      - name: Run release cases
+        if: steps.release.outcome == 'success'
+        run: |
           failed=0
-          for build in release candidate; do
-            (
-              cd "$build"
-              if ! (corepack pnpm install --frozen-lockfile && corepack pnpm run ensure:electron-runtime && corepack pnpm run build:electron-vite --mode e2e) > "$RUNNER_TEMP/$build.log" 2>&1; then
-                echo "$build desktop build failed"
-                exit 1
-              fi
-              failed_cases=0
-              node "$driver" "$build" "$RUNNER_TEMP/$build" full || failed_cases=1
-              for scenario in reset timeout; do
-                node "$driver" "$build" "$RUNNER_TEMP/$build-$scenario" "$scenario" || failed_cases=1
-              done
-              exit "$failed_cases"
-            ) || failed=1
-          done
-          (cd release && node "$driver" release-save "$RUNNER_TEMP/shared" save) || failed=1
-          (cd candidate && node "$driver" candidate-reopen "$RUNNER_TEMP/shared" reopen) || failed=1
-          (cd release && node "$driver" release-reopen "$RUNNER_TEMP/shared" reopen) || failed=1
+          driver="$RUNNER_TEMP/driver/driver.cjs"
+          node "$driver" release "$RUNNER_TEMP/release" full || failed=1
+          node "$driver" release-reset "$RUNNER_TEMP/release-reset" reset || failed=1
+          node "$driver" release-timeout "$RUNNER_TEMP/release-timeout" timeout || failed=1
+          node "$driver" release-save "$RUNNER_TEMP/shared" save || failed=1
+          mv out "$RUNNER_TEMP/release-out"
           exit "$failed"
+      - uses: actions/checkout@v6
+        if: ${{ !cancelled() }}
+        with:
+          persist-credentials: false
+          clean: false
+      - name: Build candidate
+        id: candidate
+        if: ${{ !cancelled() }}
+        run: |
+          pnpm run build:electron-vite --mode e2e > "$RUNNER_TEMP/candidate-build.log" 2>&1
+      - name: Run candidate cases
+        if: ${{ !cancelled() && steps.candidate.outcome == 'success' }}
+        run: |
+          failed=0
+          driver="$RUNNER_TEMP/driver/driver.cjs"
+          node "$driver" candidate "$RUNNER_TEMP/candidate" full || failed=1
+          node "$driver" candidate-reset "$RUNNER_TEMP/candidate-reset" reset || failed=1
+          node "$driver" candidate-timeout "$RUNNER_TEMP/candidate-timeout" timeout || failed=1
+          node "$driver" candidate-reopen "$RUNNER_TEMP/shared" reopen || failed=1
+          exit "$failed"
+      - uses: actions/checkout@v6
+        if: ${{ !cancelled() && steps.release.outcome == 'success' }}
+        with:
+          ref: baae60bf2c9fa34f072c8b6b7c4863ec8859c8cb
+          persist-credentials: false
+          clean: false
+      - name: Reopen profile in release
+        if: ${{ !cancelled() && steps.release.outcome == 'success' }}
+        run: |
+          if [ -d out ]; then mv out "$RUNNER_TEMP/candidate-out"; fi
+          mv "$RUNNER_TEMP/release-out" out
+          node "$RUNNER_TEMP/driver/driver.cjs" release-reopen "$RUNNER_TEMP/shared" reopen
       - name: Remove disposable credentials
         if: always()
         run: security delete-keychain "$RUNNER_TEMP/fixture.keychain-db"

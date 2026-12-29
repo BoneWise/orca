@@ -6,8 +6,16 @@ const mkdir = (dir) => fs.mkdirSync(dir, {recursive:true, mode:0o700})
 const write = (file, value) => fs.writeFileSync(file, JSON.stringify(value), {mode:0o600})
 for (const dir of ['data', 'bin', 'project', 'tmp', 'claude', 'codex', 'runtime', 'config', 'cache', 'state', 'share']) mkdir(join(dir))
 mkdir(home)
-fs.copyFileSync(path.join(__dirname, 'codex.py'), join('bin', 'codex'))
-fs.chmodSync(join('bin', 'codex'), 0o700)
+fs.copyFileSync(path.join(__dirname, 'codex.py'), join('bin', 'codex-fixture.py'))
+fs.chmodSync(join('bin', 'codex-fixture.py'), 0o700)
+fs.writeFileSync(join('bin','codex'), `#!/bin/bash
+dir=\$(dirname "$0")
+case " $* " in
+  *" app-server "*|*" --version "*) ;;
+  *) printf '%s\\n' "\${CODEX_HOME:-}" >> "$dir/terminal-homes" ;;
+esac
+exec "$dir/codex-fixture.py" "$@"
+`, {mode:0o700})
 fs.writeFileSync(join('bin', 'claude'), `#!/bin/bash
 case "$*" in
   *--version*) echo "2.1.99 (Claude Code)" ;;
@@ -24,6 +32,7 @@ function codexAuth(dir, letter) {
   fs.writeFileSync(path.join(dir,'config.toml'), 'chatgpt_base_url = "http://127.0.0.1:1"\n')
 }
 codexAuth(join('codex'), 'system')
+if (process.platform === 'linux') codexAuth(path.join(home,'.codex'), 'system')
 const codexManagedAccounts = ['a','b'].map(letter => {
   const id = 'codex-' + letter
   const managedHomePath = join('data','codex-accounts',id,'home')
