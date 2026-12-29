@@ -1,6 +1,6 @@
 const fs = require('node:fs')
 const path = require('node:path')
-const [root, home] = process.argv.slice(2)
+const [root, home, selection] = process.argv.slice(2)
 const join = (...parts) => path.join(root, ...parts)
 const mkdir = (dir) => fs.mkdirSync(dir, {recursive:true, mode:0o700})
 const write = (file, value) => fs.writeFileSync(file, JSON.stringify(value), {mode:0o600})
@@ -48,4 +48,4 @@ const claudeManagedAccounts = ['a','b'].map(letter => {
   write(path.join(managedAuthPath,'.claude.json'), {oauthAccount:{emailAddress:id+'@example.invalid',accountUuid:id,organizationUuid:'fixture-organization'}})
   return {id,email:id+'@example.invalid',managedAuthPath,managedAuthRuntime:'host',authMethod:'subscription-oauth',...metadata}
 })
-write(join('data','orca-data.json'), {settings:{codexManagedAccounts,claudeManagedAccounts,activeCodexManagedAccountId:'codex-a',activeClaudeManagedAccountId:'claude-a',experimentalSharedCodexServers:false,experimentalSharedCodexServersUserSet:true}})
+write(join('data','orca-data.json'), {settings:{codexManagedAccounts,claudeManagedAccounts,activeCodexManagedAccountId:selection==='system'?null:'codex-a',activeClaudeManagedAccountId:selection==='system'?null:'claude-a',experimentalSharedCodexServers:false,experimentalSharedCodexServersUserSet:true}})

@@ -16,12 +16,21 @@ async function check(name, work) {
 }
 async function shot(name) {
   if (!shots) return
-  const session = await page.context().newCDPSession(page)
+  let timer
+  const capture = async () => {
+    const session = await page.context().newCDPSession(page)
+    try {
+      const {data} = await session.send('Page.captureScreenshot',{format:'png',captureBeyondViewport:false})
+      return data
+    } finally { void session.detach().catch(()=>{}) }
+  }
   try {
-    const result = await session.send('Page.captureScreenshot',{format:'png',captureBeyondViewport:false})
-    fs.writeFileSync(path.join(shots,label+'-'+name+'.png'),Buffer.from(result.data,'base64'))
+    const data = await Promise.race([capture(),new Promise((_,reject)=>{
+      timer=setTimeout(()=>reject(Error('Capture timed out')),4000)
+    })])
+    fs.writeFileSync(path.join(shots,label+'-'+name+'.png'),Buffer.from(data,'base64'))
   } catch (error) { report('screenshot '+name,{blocked:error.name}) }
-  finally { await session.detach() }
+  finally { clearTimeout(timer) }
 }
 async function list() {
   return page.evaluate(async () => {
@@ -37,8 +46,9 @@ async function openMenu(provider) {
   for (let i=0; i<2; i++) if (await page.getByRole('menu').count()) await page.keyboard.press('Escape')
   let trigger = page.getByRole('button',{name:new RegExp('Open '+provider+' details and account switcher','i')})
   if (!(await trigger.count())) {
-    await page.getByRole('button',{name:'Usage',exact:true}).first().click()
+    await page.getByRole('button',{name:'Usage',exact:true}).first().press('Enter')
     trigger = page.getByRole('menu').first().getByRole('menuitem').filter({hasText:new RegExp(provider,'i')}).first()
+    await trigger.focus()
     await trigger.press('ArrowRight')
     await page.getByRole('menu').nth(1).waitFor()
   } else {
@@ -46,11 +56,46 @@ async function openMenu(provider) {
   }
   const menu = page.getByRole('menu').last()
   await menu.waitFor()
+  await menu.locator('[data-variant="account-row"]').first().waitFor()
   return menu
 }
 async function selectMenu(provider, who) {
   const menu = await openMenu(provider)
-  await menu.locator('[data-variant="account-row"]').filter({hasText:who}).last().press('Enter')
+  const row = menu.locator('[data-variant="account-row"]').filter({hasText:who}).first()
+  await row.press('Enter')
+}
+function installClaudeFixture({session}) {
+  const fixture = session.defaultSession
+  fixture.protocol.handle('https', (request) => {
+    if (request.url !== 'https://api.anthropic.com/api/oauth/usage') {
+      return new Response(null,{status:503})
+    }
+    const token = request.headers.get('authorization')
+    const utilization = token === 'Bearer fixture-a' ? 17 : token === 'Bearer fixture-b' ? 39 : null
+    if (utilization === null) return new Response(null,{status:401})
+    return Response.json({five_hour:{utilization,resets_at:new Date(Date.now()+3600000).toISOString()}})
+  })
+  return true
+}
+async function installLinuxClaudeFixture(port) {
+  const targets = await (await fetch('http://127.0.0.1:'+port+'/json/list')).json()
+  const socket = new WebSocket(targets[0].webSocketDebuggerUrl)
+  try {
+    const result = await new Promise((resolve,reject)=>{
+      const expire=setTimeout(()=>reject(Error('Fixture setup timed out')),5000)
+      socket.addEventListener('open',()=>socket.send(JSON.stringify({id:1,method:'Runtime.evaluate',params:{
+        expression:'('+installClaudeFixture.toString()+')(process.mainModule.require("electron"))',
+        returnByValue:true
+      }})),{once:true})
+      socket.addEventListener('message',message=>{
+        const value=JSON.parse(message.data)
+        if (value.id!==1) return
+        clearTimeout(expire)
+        resolve(value.result?.result?.value)
+      })
+    })
+    assert.equal(result,true)
+  } finally { socket.close() }
 }
 async function main() {
   if (hosted) {
@@ -66,6 +111,7 @@ async function main() {
     },timeout:45000})
     page = await electron.firstWindow({timeout:30000})
     assert(await electron.evaluate(({app},data)=>app.getPath('userData')===data,join('data')))
+    if (mode!=='claude-usage') await electron.evaluate(installClaudeFixture)
   } else {
     browser = await chromium.connectOverCDP('http://127.0.0.1:'+cdp,{timeout:15000})
     page = browser.contexts()[0].pages()[0]
@@ -80,6 +126,24 @@ async function main() {
   for (const label of ['Got it','Stay in terminal','Not now','Dismiss notice']) {
     const button = page.getByRole('button',{name:label,exact:true}).first()
     if (await button.isVisible()) await button.click({timeout:1800}).catch(()=>{})
+  }
+  if (mode === 'claude-usage') {
+    await check('Claude usage routing',async()=>{
+      if (hosted) assert(await electron.evaluate(installClaudeFixture))
+      else await installLinuxClaudeFixture(process.argv[6])
+      const readings=[]
+      for (const letter of ['a','b']) {
+        readings.push(await page.evaluate(async letter=>{
+          await window.api.claudeAccounts.select({accountId:'claude-'+letter})
+          const {claude}=await window.api.rateLimits.refreshClaudeForTarget({runtime:'host',wslDistro:null})
+          return {used:claude?.session?.usedPercent,status:claude?.status}
+        },letter))
+      }
+      report('Claude usage readings',readings)
+      assert.deepEqual(readings.map(r=>r.used),[17,39])
+      return readings
+    })
+    return
   }
   if (mode === 'diagnose') {
     console.log((await page.locator('body').innerText()).slice(0,3000))
@@ -141,21 +205,24 @@ async function main() {
       await Promise.allSettled([state.refreshCodexRateLimitsForTarget(target),state.refreshClaudeRateLimitsForTarget(target)])
     })
   }
-  if (mode !== 'save') for (const provider of ['Codex','Claude']) {
+  if (mode === 'full' || mode === 'menus') for (const provider of ['Codex','Claude']) {
     await check(provider+' menu',async()=>{
       const menu = await openMenu(provider)
       await menu.getByText(provider.toLowerCase()+'-b@example.invalid',{exact:false}).first().waitFor()
       await shot(provider+'-menu')
-      const rows = await menu.getByRole('menuitem').evaluateAll(nodes=>nodes.map(node=>({
+      const rows = await menu.locator('[data-variant="account-row"]').evaluateAll(nodes=>nodes.map(node=>({
         label:(node.getAttribute('title') ?? '')+' '+node.textContent,
         checked:node.getAttribute('aria-current')==='true'
       })))
-      assert(rows.length)
+      if (!hosted) report(provider+' rendered account rows',rows)
+      assert(rows.some(row=>row.label.includes(provider.toLowerCase()+'-a@example.invalid') && row.checked))
+      assert(rows.some(row=>row.label.includes(provider.toLowerCase()+'-b@example.invalid') && !row.checked))
+      assert(rows.some(row=>row.label.includes('System default')))
       await page.keyboard.press('Escape')
       return rows.map(r=>({label:r.label.match(/(?:codex|claude)-[ab]@example\.invalid|System default|Manage accounts|Usage unavailable|Signed out|Accounts|Used|Left/i)?.[0] ?? 'other',checked:r.checked}))
     })
   }
-  if (mode !== 'save') await check('Restart Codex terminal',async()=>{
+  if (mode === 'restart' || mode === 'restart-default') await check('Restart Codex terminal',async()=>{
     const worktree = await page.evaluate(async folder=>{
       const call = (method, params) => window.api.runtime.call({method,params})
       await call('repo.add',{path:folder,kind:'folder',displayName:'Fixture Folder'})
@@ -177,24 +244,26 @@ async function main() {
     }
     await waitForHome(0,['/codex-a/home'])
     const notice = page.getByRole('button',{name:'Restart',exact:true})
-    for (const name of ['codex-b@example.invalid','System default']) {
-      await selectMenu('Codex',name)
+    for (const name of mode==='restart-default' ? ['System default'] : ['codex-b@example.invalid','System default']) {
+      try { await selectMenu('Codex',name) } catch (error) { throw Error('Could not select '+name+' in the Codex menu ('+error.message.split('\n')[0]+')') }
       for (let attempt=0; attempt<30; attempt++) {
         if ((await list()).codex.active === (name.startsWith('codex')?'codex-b':null)) break
         await delay(120)
       }
       assert.equal((await list()).codex.active,name.startsWith('codex')?'codex-b':null,'Menu did not select the target')
       for (let i=0; i<2; i++) if (await page.getByRole('menu').count()) await page.keyboard.press('Escape')
-      await notice.waitFor()
+      await notice.waitFor().catch(()=>{throw Error('Restart notice did not render after selecting '+name)})
       await shot(name.startsWith('codex')?'restart-b':'restart-system')
       const offset = launchHomes().length
       await notice.click()
-      await waitForHome(offset,name.startsWith('codex')?['/codex-b/home']:['/codex','/.codex'])
+      await waitForHome(offset,name.startsWith('codex')?['/codex-b/home']:['/codex','/.codex','/codex-runtime-home/home'])
       await notice.waitFor({state:'hidden'})
       assert.equal((await list()).codex.active,name.startsWith('codex')?'codex-b':null)
+      report('Restart target observed',name.startsWith('codex')?'B':'System default')
     }
-    return 'Restart notice and restart action observed for both targets'
+    return mode==='restart-default' ? 'Restart notice and new System default launch observed' : 'Restart notices and new launches observed'
   })
+  if (mode === 'restart' || mode === 'restart-default') return
   async function openSettings() {
     for (let i=0; i<2; i++) if (await page.getByRole('menu').count()) await page.keyboard.press('Escape')
     await page.keyboard.press('Escape')
@@ -206,11 +275,11 @@ async function main() {
   }
   async function providerSettings(p) {
     const section=page.locator('#accounts-'+p)
-    const collapsed=section.locator('button[aria-expanded="false"]').first()
+    const collapsed=section.locator('button[aria-controls="accounts-'+p+'-details"][aria-expanded="false"]')
     if (await collapsed.isVisible()) await collapsed.click()
     return section
   }
-  if (mode !== 'save') await check('Settings',async()=>{
+  if (mode === 'full' || mode === 'menus' || mode === 'rendered-default') await check('Settings',async()=>{
     await openSettings()
     const settings = {}
     for (const p of ['codex','claude']) {
@@ -220,11 +289,34 @@ async function main() {
         label:n.getAttribute('data-saved-account') || (n.textContent.includes('System default') ? 'System default' : 'other'),
         current:n.hasAttribute('data-current')
       })))
-      await shot(p+'-settings')
+      await shot(p+'-settings'+(mode==='rendered-default'?'-system':''))
+    }
+    if (mode==='rendered-default') {
+      assert(settings.codex.some(x=>x.label==='System default' && x.current))
+      assert(settings.claude.some(x=>x.label==='System default' && x.current))
     }
     return settings
   })
-  if (mode !== 'save') await check('Codex usage routing',async()=>{
+  if (mode==='rendered-default') return
+  if (mode==='menus') {
+    await check('Settings System default',async()=>{
+      await page.evaluate(async()=>{
+        for (const p of ['codex','claude']) await window.api[p+'Accounts'].select({accountId:null})
+        await window.__store.getState().fetchSettings()
+      })
+      const observed={}
+      for (const p of ['codex','claude']) {
+        const section=await providerSettings(p)
+        const row=section.locator('[data-account-card][data-current]').filter({hasText:'System default'})
+        await row.waitFor()
+        observed[p]=true
+        await shot(p+'-settings-system')
+      }
+      return observed
+    })
+    return
+  }
+  if (mode === 'full') await check('Codex usage routing',async()=>{
     const events = () => fs.readFileSync(join('bin','provider-events.jsonl'),'utf8').trim().split('\n').map(line=>JSON.parse(line))
     for (const id of ['codex-a','codex-b']) {
       const offset=events().length
@@ -249,7 +341,7 @@ async function main() {
     return selected
   })
   if (mode==='save') return
-  await check('System default',async()=>{
+  if (mode === 'full') await check('System default',async()=>{
     for (const p of ['Codex','Claude']) {
       await selectMenu(p,'System default')
       const selected = await list()
@@ -258,6 +350,10 @@ async function main() {
       await shot(p+'-system')
       await page.keyboard.press('Escape')
     }
+    await page.evaluate(async()=>{
+      await window.api.codexAccounts.select({accountId:'codex-b'})
+      await window.api.claudeAccounts.select({accountId:'claude-b'})
+    })
     return 'Both selected'
   })
   await check('Remove',async()=>{
@@ -265,9 +361,9 @@ async function main() {
     for (const p of ['codex','claude']) {
       const section=await providerSettings(p)
       const row=section.locator('[data-saved-account="'+p+'-a"]')
-      await row.getByRole('button',{name:/More actions for/i}).click()
-      await page.getByRole('menuitem',{name:'Remove…'}).click()
-      await page.getByRole('button',{name:'Remove account',exact:true}).click()
+      await row.getByRole('button',{name:/More actions for/i}).click().catch(()=>{throw Error(p+' row actions inaccessible')})
+      await page.getByRole('menuitem',{name:/^Remove/}).click().catch(()=>{throw Error(p+' remove menu action inaccessible')})
+      await page.getByRole('button',{name:'Remove account',exact:true}).click().catch(()=>{throw Error(p+' remove confirmation inaccessible')})
       await row.waitFor({state:'detached'})
     }
     const observed=await list()

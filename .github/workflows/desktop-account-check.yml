@@ -30,8 +30,11 @@ jobs:
           security set-keychain-settings -lut 2400 "$chain"
           security default-keychain -s "$chain"
           security list-keychains -s "$chain"
-          for profile in release candidate shared release-reset candidate-reset release-timeout candidate-timeout; do
+          for profile in release candidate shared release-reset candidate-reset release-timeout candidate-timeout release-claude candidate-claude release-default candidate-default release-restart candidate-restart release-remove candidate-remove; do
             node "$RUNNER_TEMP/driver/prepare.cjs" "$RUNNER_TEMP/$profile" "$HOME"
+          done
+          for profile in release-settings candidate-settings; do
+            node "$RUNNER_TEMP/driver/prepare.cjs" "$RUNNER_TEMP/$profile" "$HOME" system
           done
       - uses: actions/checkout@v6
         with:
@@ -55,6 +58,11 @@ jobs:
           node "$driver" release "$RUNNER_TEMP/release" full || failed=1
           node "$driver" release-reset "$RUNNER_TEMP/release-reset" reset || failed=1
           node "$driver" release-timeout "$RUNNER_TEMP/release-timeout" timeout || failed=1
+          node "$driver" release-claude "$RUNNER_TEMP/release-claude" claude-usage || failed=1
+          node "$driver" release-default "$RUNNER_TEMP/release-default" restart-default || failed=1
+          node "$driver" release-restart "$RUNNER_TEMP/release-restart" restart || failed=1
+          node "$driver" release-remove "$RUNNER_TEMP/release-remove" remove || failed=1
+          node "$driver" release-settings "$RUNNER_TEMP/release-settings" rendered-default || failed=1
           node "$driver" release-save "$RUNNER_TEMP/shared" save || failed=1
           mv out "$RUNNER_TEMP/release-out"
           exit "$failed"
@@ -76,6 +84,11 @@ jobs:
           node "$driver" candidate "$RUNNER_TEMP/candidate" full || failed=1
           node "$driver" candidate-reset "$RUNNER_TEMP/candidate-reset" reset || failed=1
           node "$driver" candidate-timeout "$RUNNER_TEMP/candidate-timeout" timeout || failed=1
+          node "$driver" candidate-claude "$RUNNER_TEMP/candidate-claude" claude-usage || failed=1
+          node "$driver" candidate-default "$RUNNER_TEMP/candidate-default" restart-default || failed=1
+          node "$driver" candidate-restart "$RUNNER_TEMP/candidate-restart" restart || failed=1
+          node "$driver" candidate-remove "$RUNNER_TEMP/candidate-remove" remove || failed=1
+          node "$driver" candidate-settings "$RUNNER_TEMP/candidate-settings" rendered-default || failed=1
           node "$driver" candidate-reopen "$RUNNER_TEMP/shared" reopen || failed=1
           exit "$failed"
       - uses: actions/checkout@v6
