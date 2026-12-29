@@ -15,6 +15,7 @@ import { HistoryReader } from '../../daemon/history/restoration/history-reader'
 import type { Store } from '../../persistence/loading-store/store'
 import { exportWslMoveManifest } from '../../persistence/moving-wsl-projects/manifest-scope/wsl-move-manifest-export'
 import { runGatedWslMoveDesktopRewritePass } from '../../persistence/moving-wsl-projects/desktop-state/wsl-move-desktop-rewrite'
+import { pushMovedProjectConfigToConnectedHosts } from './wsl-host-desktop-settings-push'
 import { wslMovedChatSource } from '../../persistence/moving-wsl-projects/desktop-state/wsl-moved-chat-record-lookup'
 import { setWslMoveSavedTextKeeper } from '../../persistence/moving-wsl-projects/desktop-state/wsl-move-rewrite-step'
 import type { WslMoveCutover } from '../../../shared/wsl-move/wsl-move-cutover'
@@ -313,6 +314,8 @@ export function createWslMoveDriverDeps(
     keepUnsavedEdits: unsavedEditsKeeper(store, runtime, userDataPath),
     // The pass reloads the window it held at commit (wsl-move-window-write-hold.ts).
     finishOnDesktop: async () => {
+      // Not awaited: a slow host must not hold the window the move froze.
+      void pushMovedProjectConfigToConnectedHosts(userDataPath, store)
       await runGatedWslMoveDesktopRewritePass({ userDataPath })
       for (const [id, generation] of sleepsByMoves) {
         // An earlier run may have paused a workspace whose move this one finishes.
